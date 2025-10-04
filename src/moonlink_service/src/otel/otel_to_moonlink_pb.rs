@@ -433,8 +433,8 @@ mod tests {
     use moonlink_pb::{row_value, Array, RowValue, Struct as MlStruct};
     use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, EntityRef, KeyValue};
     use opentelemetry_proto::tonic::metrics::v1::{
-        metric, AggregationTemporality, Gauge, Histogram, HistogramDataPoint, Metric,
-        NumberDataPoint, Sum,
+        exemplar, metric, AggregationTemporality, Exemplar, Gauge, Histogram, HistogramDataPoint,
+        Metric, NumberDataPoint, Sum,
     };
 
     fn as_bytes(rv: &RowValue) -> Option<Vec<u8>> {
@@ -785,5 +785,284 @@ mod tests {
             assert_eq!(r.len(), 29);
             assert!(is_null(&r[23])); // sum is null
         }
+    }
+
+    #[test]
+    fn test_number_point_exemplars_conversion() {
+        let e1 = Exemplar {
+            time_unix_nano: 777,
+            value: Some(exemplar::Value::AsInt(9)),
+            filtered_attributes: vec![kv_str("e", "x")],
+            trace_id: vec![1; 16],
+            span_id: vec![2; 8],
+        };
+        let e2 = Exemplar {
+            time_unix_nano: 888,
+            value: Some(exemplar::Value::AsDouble(3.5)),
+            filtered_attributes: vec![],
+            trace_id: vec![],
+            span_id: vec![],
+        };
+
+        let dp = NumberDataPoint {
+            attributes: vec![],
+            start_time_unix_nano: 1,
+            time_unix_nano: 2,
+            value: Some(
+                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(5),
+            ),
+            exemplars: vec![e1, e2],
+            flags: 0,
+        };
+
+        let metric = Metric {
+            name: "m".into(),
+            description: "".into(),
+            unit: "".into(),
+            metadata: vec![],
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![dp],
+            })),
+        };
+        let req = make_req_with_metrics(vec![metric], vec![], vec![], "s", vec![]);
+        let rows = export_metrics_to_moonlink_rows(&req);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0].values;
+
+        let exs = as_array(&r[21]).expect("exemplars should be array");
+        assert_eq!(exs.values.len(), 2);
+
+        // First exemplar (int value + trace/span ids + filtered attrs)
+        let ex0 = as_struct(&exs.values[0]).unwrap();
+        assert_eq!(as_i64(&ex0.fields[0]).unwrap(), 777);
+        assert_eq!(as_i64(&ex0.fields[1]).unwrap(), 9);
+        assert!(is_null(&ex0.fields[2]));
+        assert_eq!(as_bytes(&ex0.fields[3]).unwrap(), vec![1; 16]);
+        assert_eq!(as_bytes(&ex0.fields[4]).unwrap(), vec![2; 8]);
+        let fa = as_array(&ex0.fields[5]).unwrap();
+        assert_eq!(fa.values.len(), 1);
+        let fa0 = as_struct(&fa.values[0]).unwrap();
+        assert_eq!(as_bytes(&fa0.fields[0]).unwrap(), b"e".to_vec());
+        assert!(any_is_string_bytes(&fa0.fields[1], b"x"));
+
+        // Second exemplar (double value, no trace/span ids, no attrs)
+        let ex1 = as_struct(&exs.values[1]).unwrap();
+        assert_eq!(as_i64(&ex1.fields[0]).unwrap(), 888);
+        assert!(is_null(&ex1.fields[1]));
+        assert!((as_f64(&ex1.fields[2]).unwrap() - 3.5).abs() < 1e-9);
+        assert!(is_null(&ex1.fields[3]));
+        assert!(is_null(&ex1.fields[4]));
+        let fa1 = as_array(&ex1.fields[5]).unwrap();
+        assert_eq!(fa1.values.len(), 0);
+    }
+
+    #[test]
+    fn test_entity_ref_description_pairs_and_schema_url() {
+        let dp = NumberDataPoint {
+            attributes: vec![],
+            start_time_unix_nano: 0,
+            time_unix_nano: 1,
+            value: Some(
+                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsDouble(1.0),
+            ),
+            exemplars: vec![],
+            flags: 0,
+        };
+        let metric = Metric {
+            name: "m".into(),
+            description: "".into(),
+            unit: "".into(),
+            metadata: vec![],
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![dp],
+            })),
+        };
+
+        // Resource attributes contain one key present and leave one missing on purpose
+        let resource_attrs = vec![kv_str("res_k", "res_v")];
+        let entity_refs = vec![EntityRef {
+            r#type: "service".into(),
+            id_keys: vec!["res_k".into(), "missing".into()],
+            description_keys: vec!["res_k".into()],
+            schema_url: "http://schema".into(),
+        }];
+
+        let req = make_req_with_metrics(vec![metric], resource_attrs, entity_refs, "s", vec![]);
+        let rows = export_metrics_to_moonlink_rows(&req);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0].values;
+
+        // entity_refs -> Array<Struct{type, id_pairs, desc_pairs, schema_url}>
+        let ers = as_array(&r[2]).unwrap();
+        assert_eq!(ers.values.len(), 1);
+        let er0 = as_struct(&ers.values[0]).unwrap();
+        assert_eq!(as_bytes(&er0.fields[0]).unwrap(), b"service".to_vec());
+
+        // id_pairs: present key has value; missing key maps to AnyValueStruct all-null
+        let id_pairs = as_array(&er0.fields[1]).unwrap();
+        assert_eq!(id_pairs.values.len(), 2);
+        let id_present = as_struct(&id_pairs.values[0]).unwrap();
+        assert_eq!(as_bytes(&id_present.fields[0]).unwrap(), b"res_k".to_vec());
+        assert!(any_is_string_bytes(&id_present.fields[1], b"res_v"));
+
+        let id_missing = as_struct(&id_pairs.values[1]).unwrap();
+        assert_eq!(
+            as_bytes(&id_missing.fields[0]).unwrap(),
+            b"missing".to_vec()
+        );
+        assert!(any_all_null(&id_missing.fields[1]));
+
+        // description_pairs: present key mapped
+        let desc_pairs = as_array(&er0.fields[2]).unwrap();
+        assert_eq!(desc_pairs.values.len(), 1);
+        let d0 = as_struct(&desc_pairs.values[0]).unwrap();
+        assert_eq!(as_bytes(&d0.fields[0]).unwrap(), b"res_k".to_vec());
+        assert!(any_is_string_bytes(&d0.fields[1], b"res_v"));
+
+        // schema_url present
+        assert_eq!(as_bytes(&er0.fields[3]).unwrap(), b"http://schema".to_vec());
+    }
+
+    #[test]
+    fn test_anyvalue_primitive_slots_in_point_attributes() {
+        use opentelemetry_proto::tonic::common::v1::{any_value, AnyValue, KeyValue as OtelKV};
+
+        let attrs = vec![
+            kv_str("s", "hello"),
+            kv_i64("i", 42),
+            OtelKV {
+                key: "d".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::DoubleValue(1.25)),
+                }),
+            },
+            kv_bool("b", false),
+            OtelKV {
+                key: "bin".into(),
+                value: Some(AnyValue {
+                    value: Some(any_value::Value::BytesValue(vec![1, 2, 3])),
+                }),
+            },
+        ];
+
+        let dp = NumberDataPoint {
+            attributes: attrs,
+            start_time_unix_nano: 10,
+            time_unix_nano: 20,
+            value: Some(
+                opentelemetry_proto::tonic::metrics::v1::number_data_point::Value::AsInt(0),
+            ),
+            exemplars: vec![],
+            flags: 0,
+        };
+        let metric = Metric {
+            name: "m".into(),
+            description: "".into(),
+            unit: "".into(),
+            metadata: vec![],
+            data: Some(metric::Data::Gauge(Gauge {
+                data_points: vec![dp],
+            })),
+        };
+        let req = make_req_with_metrics(vec![metric], vec![], vec![], "s", vec![]);
+        let rows = export_metrics_to_moonlink_rows(&req);
+        let r = &rows[0].values;
+
+        let pas = as_array(&r[15]).unwrap();
+        assert_eq!(pas.values.len(), 5);
+
+        // Helper to get AnyValueStruct for a given key
+        fn get_any<'a>(arr: &'a Array, key: &[u8]) -> &'a RowValue {
+            for v in &arr.values {
+                let st = as_struct(v).unwrap();
+                if as_bytes(&st.fields[0]).unwrap() == key {
+                    return &st.fields[1];
+                }
+            }
+            panic!("key not found");
+        }
+
+        // string_value
+        let any_s = get_any(pas, b"s");
+        let slots = any_slots(any_s).unwrap();
+        assert_eq!(as_bytes(&slots[0]).unwrap(), b"hello".to_vec());
+        assert!(
+            is_null(&slots[1]) && is_null(&slots[2]) && is_null(&slots[3]) && is_null(&slots[4])
+        );
+
+        // int_value
+        let any_i = any_slots(get_any(pas, b"i")).unwrap();
+        assert_eq!(as_i64(&any_i[1]).unwrap(), 42);
+        assert!(
+            is_null(&any_i[0]) && is_null(&any_i[2]) && is_null(&any_i[3]) && is_null(&any_i[4])
+        );
+
+        // double_value
+        let any_d = any_slots(get_any(pas, b"d")).unwrap();
+        assert!((as_f64(&any_d[2]).unwrap() - 1.25).abs() < 1e-9);
+        assert!(
+            is_null(&any_d[0]) && is_null(&any_d[1]) && is_null(&any_d[3]) && is_null(&any_d[4])
+        );
+
+        // bool_value
+        let any_b = any_slots(get_any(pas, b"b")).unwrap();
+        assert!(!any_get_bool(&RowValue {
+            kind: Some(row_value::Kind::Struct(MlStruct {
+                fields: any_b.to_vec()
+            }))
+        })
+        .unwrap());
+
+        // bytes_value
+        let any_bin = any_slots(get_any(pas, b"bin")).unwrap();
+        assert_eq!(as_bytes(&any_bin[4]).unwrap(), vec![1, 2, 3]);
+        assert!(
+            is_null(&any_bin[0])
+                && is_null(&any_bin[1])
+                && is_null(&any_bin[2])
+                && is_null(&any_bin[3])
+        );
+    }
+
+    #[test]
+    fn test_histogram_min_max_and_null_number_columns() {
+        let dp = HistogramDataPoint {
+            attributes: vec![],
+            start_time_unix_nano: 1,
+            time_unix_nano: 2,
+            count: 10,
+            sum: Some(5.0),
+            bucket_counts: vec![3, 7],
+            explicit_bounds: vec![0.0],
+            exemplars: vec![],
+            flags: 0,
+            min: Some(0.5),
+            max: Some(9.5),
+        };
+        let metric = Metric {
+            name: "h".into(),
+            description: "".into(),
+            unit: "".into(),
+            metadata: vec![],
+            data: Some(metric::Data::Histogram(Histogram {
+                data_points: vec![dp],
+                aggregation_temporality: AggregationTemporality::Delta as i32,
+            })),
+        };
+        let req = make_req_with_metrics(vec![metric], vec![], vec![], "s", vec![]);
+        let rows = export_metrics_to_moonlink_rows(&req);
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0].values;
+
+        // number columns should be null for histogram rows
+        assert!(is_null(&r[17]));
+        assert!(is_null(&r[18]));
+        assert!(is_null(&r[19]));
+        assert!(is_null(&r[20]));
+        assert!(is_null(&r[21]));
+
+        // min/max present
+        assert!((as_f64(&r[24]).unwrap() - 0.5).abs() < 1e-9);
+        assert!((as_f64(&r[25]).unwrap() - 9.5).abs() < 1e-9);
     }
 }
